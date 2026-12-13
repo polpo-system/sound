@@ -19,8 +19,9 @@ CONST
   EINTR = 4; ENOENT = 2; EAGAIN = 11; EACCES = 13; EBUSY = 16; ENODEV = 19; EINVAL = 22;
   ENOTTY = 25; EPIPE = 32;
 
-  (* struct snd_pcm_hw_params as 151 words: masks from word 1, intervals from word 65, 3 words each *)
-  ParamWords = 151; ParamSize = 604; Ivl = 65; PInfo = 130;
+  (* struct snd_pcm_hw_params as 151 words (152 on 64-bit Linux: fifo_size is a long): masks from word 1, intervals
+    from word 65, 3 words each *)
+  ParamWords = 152; Ivl = 65; PInfo = 130;
   IChannels = 2; IRate = 3; IPeriodTime = 4; IBufferTime = 8; IBufferSize = 9;
 
   OSSNames = "vol bass treble synth pcm speaker line mic cd mix pcm2 rec igain ogain line1 line2 line3 dig1 dig2 dig3 phin phout video radio monitor";
@@ -77,8 +78,8 @@ TYPE
 
 VAR
   lastError*: ARRAY 128 OF CHAR;
-  mipsIoctl, bigEndian: BOOLEAN;
-  nonblock, integerBit, valueOfs, valueSize, listSize: LONGINT;
+  mipsIoctl, bigEndian, wide: BOOLEAN;  (* wide: 64-bit Linux, where a long and a pointer have 8 bytes *)
+  nonblock, integerBit, valueOfs, valueSize, listSize, paramSize, longSize: LONGINT;
 
 PROCEDURE Append(VAR s: ARRAY OF CHAR; t: ARRAY OF CHAR);
 VAR i, j: LONGINT;
@@ -252,7 +253,7 @@ END SetExact;
 PROCEDURE Refine(fd: LONGINT; VAR p: Params): LONGINT;
 BEGIN
   p[128] := -1;  (* rmask: all parameters; the kernel clears it *)
-  RETURN Linux0.IOCtl0(fd, IOC(3, "A", 10H, ParamSize), SYSTEM.ADR(p[0]))
+  RETURN Linux0.IOCtl0(fd, IOC(3, "A", 10H, paramSize), SYSTEM.ADR(p[0]))
 END Refine;
 
 (* the first of the values in try (n of them) the device takes for interval i, else 0 *)
@@ -292,7 +293,7 @@ BEGIN
   IF (d.hwChannels < 1) OR (d.hwChannels > 2) OR (d.hwRate = 0) THEN Close0(d); RETURN -EINVAL END;
   q := p; q[Ivl + IPeriodTime * 3] := 10000; q[Ivl + IBufferTime * 3 + 1] := 250000;  (* 10 ms periods, at most 250 ms *)
   IF Refine(d.fd, q) >= 0 THEN p := q END;
-  r := Linux0.IOCtl0(d.fd, IOC(3, "A", 11H, ParamSize), SYSTEM.ADR(p[0]));
+  r := Linux0.IOCtl0(d.fd, IOC(3, "A", 11H, paramSize), SYSTEM.ADR(p[0]));
   IF r < 0 THEN Close0(d); RETURN r END;
   d.hwChannels := p[Ivl + IChannels * 3]; d.hwRate := p[Ivl + IRate * 3];
   d.bufferFrames := p[Ivl + IBufferSize * 3];
@@ -377,13 +378,16 @@ BEGIN
   RETURN TRUE
 END Open;
 
-(* ALSA writei (nr 50H) or readi (51H): frames moved or -errno *)
+(* ALSA writei (nr 50H) or readi (51H): frames moved or -errno. struct snd_xferi: result, buf, frames, a long or a
+  pointer each (8 bytes on 64-bit Linux, the low word first) *)
 PROCEDURE Xfer(d: Device; nr, adr, frames: LONGINT): LONGINT;
-VAR x: ARRAY 3 OF LONGINT; r, dir: LONGINT;
+VAR x: ARRAY 6 OF LONGINT; r, dir: LONGINT;
 BEGIN
-  x[0] := 0; x[1] := adr; x[2] := frames;
+  IF wide THEN x[0] := 0; x[1] := 0; x[2] := adr; x[3] := 0; x[4] := frames; x[5] := 0
+  ELSE x[0] := 0; x[1] := adr; x[2] := frames
+  END;
   IF nr = 50H THEN dir := 1 ELSE dir := 2 END;
-  r := Linux0.IOCtl0(d.fd, IOC(dir, "A", nr, 12), SYSTEM.ADR(x[0]));
+  r := Linux0.IOCtl0(d.fd, IOC(dir, "A", nr, 3 * longSize), SYSTEM.ADR(x[0]));
   IF r = 0 THEN RETURN x[0] ELSE RETURN r END
 END Xfer;
 
@@ -455,12 +459,14 @@ END WriteSome;
 (** frames given that the device has not played yet (playback), or holds for reading (capture), in
   the device's rate *)
 PROCEDURE Delay*(d: Device): LONGINT;
-VAR v, r: LONGINT; info: ARRAY 4 OF LONGINT;
+VAR v, r: LONGINT; info: ARRAY 4 OF LONGINT; long: ARRAY 2 OF LONGINT;
 BEGIN
   v := 0;
   IF ~d.capture & d.drained THEN RETURN 0 END;
   IF d.alsa THEN
-    r := Linux0.IOCtl0(d.fd, IOC(2, "A", 21H, 4), SYSTEM.ADR(v));
+    long[0] := 0; long[1] := 0;
+    r := Linux0.IOCtl0(d.fd, IOC(2, "A", 21H, longSize), SYSTEM.ADR(long[0]));  (* snd_pcm_sframes_t, a long *)
+    v := long[0];
     IF (r < 0) OR (v < 0) THEN v := 0 END
   ELSIF ~d.capture THEN
     r := Linux0.IOCtl0(d.fd, IOC(2, "P", 23, 4), SYSTEM.ADR(v));  (* GETODELAY, in bytes *)
@@ -585,13 +591,13 @@ BEGIN RETURN Linux0.IOCtl0(m.fd, IOC(3, "U", 11H, 272), SYSTEM.ADR(info[0]))
 END CtlInfo;
 
 PROCEDURE OpenALSAMixer(m: Mixer; card: LONGINT): LONGINT;
-VAR list: ARRAY 18 OF LONGINT; ids: ARRAY MaxControls * 16 OF LONGINT; info: ARRAY 68 OF LONGINT;
+VAR list: ARRAY 20 OF LONGINT; ids: ARRAY MaxControls * 16 OF LONGINT; info: ARRAY 68 OF LONGINT;
   r, i, k, n: LONGINT; s: SET; ch: CHAR;
 BEGIN
   m.alsa := TRUE; COPY("/dev/snd/controlC", m.path); AppendInt(m.path, card);
   m.fd := Open0(m.path, Linux0.ORDWR);
   IF m.fd < 0 THEN RETURN m.fd END;
-  i := 0; WHILE i < 18 DO list[i] := 0; INC(i) END;
+  i := 0; WHILE i < 20 DO list[i] := 0; INC(i) END;
   r := Linux0.IOCtl0(m.fd, IOC(3, "U", 10H, listSize), SYSTEM.ADR(list[0]));
   IF r < 0 THEN RETURN r END;
   n := list[3]; IF n > MaxControls THEN n := MaxControls END;
@@ -610,7 +616,8 @@ BEGIN
           REPEAT SYSTEM.GET(SYSTEM.ADR(ids[i * 16 + 4]) + k, ch); m.c[m.n].name[k] := ch; INC(k) UNTIL (ch = 0X) OR (k = 44);
           m.c[m.n].name[k] := 0X;
           IF info[16] = 1 THEN m.c[m.n].kind := Switch; m.c[m.n].min := 0; m.c[m.n].max := 1
-          ELSIF info[16] = 2 THEN m.c[m.n].kind := Volume; m.c[m.n].min := info[20]; m.c[m.n].max := info[21]
+          ELSIF info[16] = 2 THEN m.c[m.n].kind := Volume; m.c[m.n].min := info[20];
+            IF wide THEN m.c[m.n].max := info[22] ELSE m.c[m.n].max := info[21] END  (* min, max, step: longs *)
           ELSE m.c[m.n].kind := Choice; m.c[m.n].items := info[20]; m.c[m.n].min := 0; m.c[m.n].max := info[20] - 1
           END;
           m.c[m.n].count := info[18]; m.c[m.n].writable := 1 IN s; m.c[m.n].active := ~(8 IN s);
@@ -689,6 +696,13 @@ BEGIN
   RETURN i
 END This;
 
+(* the word of value k of control i in struct snd_ctl_elem_value: the values of integer and boolean controls are longs,
+  the items of enumerated ones 32-bit *)
+PROCEDURE ValueAt(m: Mixer; i, k: LONGINT): LONGINT;
+BEGIN
+  IF wide & (m.c[i].kind # Choice) THEN RETURN valueOfs + 2 * k ELSE RETURN valueOfs + k END
+END ValueAt;
+
 PROCEDURE ReadValues(m: Mixer; i: LONGINT; VAR v: ARRAY OF LONGINT): BOOLEAN;
 VAR k, r: LONGINT;
 BEGIN
@@ -701,12 +715,12 @@ END ReadValues;
 
 (** value k of control i (0 left, 1 right); MIN(LONGINT) on an error *)
 PROCEDURE GetValue*(m: Mixer; i, k: LONGINT): LONGINT;
-VAR v: ARRAY 178 OF LONGINT; x, r: LONGINT;
+VAR v: ARRAY 306 OF LONGINT; x, r: LONGINT;
 BEGIN
   IF (i < 0) OR (i >= m.n) OR (k < 0) OR (k >= m.c[i].count) THEN RETURN MIN(LONGINT) END;
   IF m.alsa THEN
     IF ~ReadValues(m, i, v) THEN RETURN MIN(LONGINT) END;
-    RETURN v[valueOfs + k]
+    RETURN v[ValueAt(m, i, k)]
   ELSE
     r := Linux0.IOCtl0(m.fd, IOC(2, "M", m.c[i].id, 4), SYSTEM.ADR(x));
     IF r < 0 THEN Error(r, m.path); RETURN MIN(LONGINT) END;
@@ -716,7 +730,7 @@ END GetValue;
 
 (** sets value k of control i to x; k = -1: all its values *)
 PROCEDURE SetValue*(m: Mixer; i, k, x: LONGINT): BOOLEAN;
-VAR v: ARRAY 178 OF LONGINT; j, y, r: LONGINT;
+VAR v: ARRAY 306 OF LONGINT; j, y, r: LONGINT;
 BEGIN
   lastError := "";
   IF (i < 0) OR (i >= m.n) OR (k >= m.c[i].count) OR ~m.c[i].writable THEN lastError := "no such value"; RETURN FALSE END;
@@ -724,7 +738,13 @@ BEGIN
   IF m.alsa THEN
     IF ~ReadValues(m, i, v) THEN RETURN FALSE END;
     j := 0;
-    WHILE j < m.c[i].count DO IF (k < 0) OR (k = j) THEN v[valueOfs + j] := x END; INC(j) END;
+    WHILE j < m.c[i].count DO
+      IF (k < 0) OR (k = j) THEN
+        v[ValueAt(m, i, j)] := x;
+        IF wide & (m.c[i].kind # Choice) THEN IF x < 0 THEN v[ValueAt(m, i, j) + 1] := -1 ELSE v[ValueAt(m, i, j) + 1] := 0 END END
+      END;
+      INC(j)
+    END;
     r := Linux0.IOCtl0(m.fd, IOC(3, "U", 13H, valueSize), SYSTEM.ADR(v[0]))
   ELSE
     r := Linux0.IOCtl0(m.fd, IOC(2, "M", m.c[i].id, 4), SYSTEM.ADR(y));
@@ -776,6 +796,12 @@ BEGIN
   ELSE valueOfs := 18; valueSize := 712
   END;
   IF Linux0.ARCH = "M68K" THEN listSize := 70 ELSE listSize := 72 END;
+  paramSize := 604; longSize := 4;
+  wide := (Linux0.ARCH = "RISCV64") OR (Linux0.ARCH = "AARCH64") OR (Linux0.ARCH = "AMD64");
+  IF wide THEN  (* longs and pointers of 8 bytes: in snd_pcm_hw_params, snd_xferi, snd_ctl_elem_list (the pointer at
+      16) and snd_ctl_elem_value (long values: 128 of them after 72 bytes, then 128 reserved) *)
+    paramSize := 608; longSize := 8; valueOfs := 18; valueSize := 1224; listSize := 80
+  END;
   lastError := ""
 END Init;
 
